@@ -42,7 +42,14 @@ export interface ExtractConfig {
 
 export interface CompressConfig {
   mode: "single" | "separate";
+  /** 单个压缩包主文件名；按父目录分包时若填写则各包均用此名（位于各自父目录下），留空则用父文件夹名 */
   outputName?: string;
+  /**
+   * 仅 `mode === "single"` 时有效：按每个文件/文件夹的**直接父目录**分组，
+   * 在对应父目录内各生成一个压缩包；包名见 `outputName`，未填时为该父文件夹名。
+   * 省略或为 `true` 时开启；仅显式 `false` 为关闭（默认开启）。
+   */
+  singleGroupByParentDir?: boolean;
   format: "zip" | "tar" | "7z";
   password?: string;
   level?: number;
@@ -116,6 +123,20 @@ export interface StepResult {
   deferredOutputPaths?: string[];
 }
 
+/** 筛选日志明细：完整输入列表 + 是否通过本步筛选（供界面高亮） */
+export type LogFilterResultItem = Pick<
+  FileItem,
+  "path" | "name" | "isDirectory"
+> & {
+  matched: boolean;
+};
+
+/** 日志结构化明细（如筛选步骤），供界面展开查看 */
+export type LogEntryDetail = {
+  kind: "filter-result";
+  items: LogFilterResultItem[];
+};
+
 export interface LogEntry {
   id: string;
   taskId: string;
@@ -124,6 +145,7 @@ export interface LogEntry {
   timestamp: number;
   level: "info" | "warn" | "error";
   message: string;
+  detail?: LogEntryDetail;
 }
 
 export interface TaskRun {

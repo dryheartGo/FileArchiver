@@ -45,6 +45,10 @@ function getLevelLabel(level: LogEntry["level"]): string {
   }
 }
 
+function hasFilterDetail(log: LogEntry): boolean {
+  return log.detail?.kind === "filter-result";
+}
+
 export default function LogViewer({
   taskId,
   store,
@@ -53,6 +57,9 @@ export default function LogViewer({
 }: Props): JSX.Element {
   const listRef = useRef<HTMLDivElement>(null);
   const [collapsedRuns, setCollapsedRuns] = useState<Set<string>>(new Set());
+  const [expandedLogDetails, setExpandedLogDetails] = useState<Set<string>>(
+    new Set(),
+  );
 
   useEffect(() => {
     store.refreshLogs(taskId);
@@ -92,6 +99,18 @@ export default function LogViewer({
         next.delete(runId);
       } else {
         next.add(runId);
+      }
+      return next;
+    });
+  };
+
+  const toggleLogDetail = (logId: string): void => {
+    setExpandedLogDetails((prev) => {
+      const next = new Set(prev);
+      if (next.has(logId)) {
+        next.delete(logId);
+      } else {
+        next.add(logId);
       }
       return next;
     });
@@ -168,17 +187,86 @@ export default function LogViewer({
                   </button>
                 </div>
                 {!isCollapsedRun &&
-                  run.logs.map((log) => (
-                    <div key={log.id} className="log-entry">
-                      <span className="log-time">
-                        {formatTime(log.timestamp)}
-                      </span>
-                      <span className={`log-level ${log.level}`}>
-                        {getLevelLabel(log.level)}
-                      </span>
-                      <span className="log-message">{log.message}</span>
-                    </div>
-                  ))}
+                  run.logs.map((log) => {
+                    const expandable = hasFilterDetail(log);
+                    const detailOpen = expandedLogDetails.has(log.id);
+                    return (
+                      <div
+                        key={log.id}
+                        className={`log-entry ${expandable ? "log-entry--expandable" : ""}`}
+                      >
+                        <div className="log-entry-row">
+                          <span className="log-time">
+                            {formatTime(log.timestamp)}
+                          </span>
+                          <span className={`log-level ${log.level}`}>
+                            {getLevelLabel(log.level)}
+                          </span>
+                          {expandable ? (
+                            <button
+                              type="button"
+                              className="log-message log-message--toggle"
+                              onClick={() => toggleLogDetail(log.id)}
+                              aria-expanded={detailOpen}
+                              title="点击查看完整列表（高亮为通过筛选）"
+                            >
+                              <span className="log-message-text">
+                                {log.message}
+                              </span>
+                              <span className="log-message-chevron" aria-hidden>
+                                {detailOpen ? "▾" : "▸"}
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="log-message">{log.message}</span>
+                          )}
+                        </div>
+                        {expandable &&
+                          detailOpen &&
+                          log.detail?.kind === "filter-result" && (
+                            <div className="log-entry-detail log-filter-matched">
+                              {log.detail.items.length === 0 ? (
+                                <div className="log-filter-matched-empty">
+                                  无待筛选文件
+                                </div>
+                              ) : (
+                                <>
+                                  <div
+                                    className="log-filter-legend"
+                                    aria-hidden
+                                  >
+                                    <span className="log-filter-legend-sample log-filter-legend-sample--hit">
+                                      通过筛选
+                                    </span>
+                                    <span className="log-filter-legend-sample log-filter-legend-sample--miss">
+                                      未通过
+                                    </span>
+                                  </div>
+                                  <ul className="log-filter-matched-list">
+                                    {log.detail.items.map((item) => (
+                                      <li
+                                        key={item.path}
+                                        className={`log-filter-matched-item ${item.matched ? "log-filter-matched-item--hit" : "log-filter-matched-item--miss"}`}
+                                      >
+                                        <span className="log-filter-matched-kind">
+                                          {item.isDirectory ? "目录" : "文件"}
+                                        </span>
+                                        <span className="log-filter-matched-name">
+                                          {item.name}
+                                        </span>
+                                        <span className="log-filter-matched-path">
+                                          {item.path}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </>
+                              )}
+                            </div>
+                          )}
+                      </div>
+                    );
+                  })}
               </div>
             );
           })}

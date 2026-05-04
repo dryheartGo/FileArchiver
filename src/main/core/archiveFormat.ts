@@ -167,7 +167,7 @@ function inferArchiveFormatFromExtension(
 
 /**
  * 若「专用解压」失败，是否可用 7za 再试一次。
- * 已走 7z 主路径的格式（含未识别时强试）与 RAR 不再重复尝试。
+ * 已走 7z 主路径的格式（含未识别时强试）、RAR、ZIP（ZIP 已在步骤内试过 unzipper + 7za）不再重复尝试。
  */
 export function canFallbackTo7z(format: DetectedArchiveFormat): boolean {
   return (
@@ -175,6 +175,7 @@ export function canFallbackTo7z(format: DetectedArchiveFormat): boolean {
     format !== "xz" &&
     format !== "bzip2" &&
     format !== "rar" &&
-    format !== "unknown"
+    format !== "unknown" &&
+    format !== "zip"
   );
 }

@@ -4,12 +4,12 @@ import {
   WorkflowStep,
   OverwriteMode,
   ExecutionContext,
+  CompressConfig,
 } from "../../shared/types";
 import { applyFilterConfig } from "./filterApply";
 import { promises as fs, createReadStream } from "fs";
 import * as path from "path";
 import { spawn } from "child_process";
-import AdmZip from "adm-zip";
 import * as tar from "tar";
 import * as unzipper from "unzipper";
 import { path7za } from "7zip-bin";
@@ -31,6 +31,9 @@ async function executeFilter(
   const config = step.config.filter!;
   const operatorLabel = config.operator === "and" ? "且" : "或";
   const filtered = applyFilterConfig(files, config);
+  const matchedNorm = new Set(
+    filtered.map((f) => path.normalize(f.path)),
+  );
 
   logger.log({
     taskId: ctx.taskId,
@@ -39,6 +42,15 @@ async function executeFilter(
     timestamp: Date.now(),
     level: "info",
     message: `筛选结果：${files.length} -> ${filtered.length}（${operatorLabel}，共 ${config.conditions.length} 条条件）`,
+    detail: {
+      kind: "filter-result",
+      items: files.map((f) => ({
+        path: f.path,
+        name: f.name,
+        isDirectory: f.isDirectory,
+        matched: matchedNorm.has(path.normalize(f.path)),
+      })),
+    },
   });
 
   return { success: true, files: filtered };
@@ -96,6 +108,23 @@ async function run7zCommand(args: string[], cwd?: string): Promise<void> {
   });
 }
 
+/** ZIP / 7Z / TAR 写入走 7za，避免 Node 侧整包进内存 */
+async function run7zCreateArchive(
+  format: "zip" | "7z" | "tar",
+  archivePath: string,
+  fileEntries: string[],
+  cwd: string | undefined,
+  password?: string,
+): Promise<void> {
+  const typeFlag =
+    format === "zip" ? "-tzip" : format === "7z" ? "-t7z" : "-ttar";
+  const args = ["a", typeFlag, "-y", archivePath, ...fileEntries];
+  if (password && format !== "tar") {
+    args.push(`-p${password}`);
+  }
+  await run7zCommand(args, cwd);
+}
+
 function buildArchiveEntries(files: FileItem[]): {
   cwd?: string;
   entries: string[];
@@ -112,6 +141,91 @@ function buildArchiveEntries(files: FileItem[]): {
   }
 
   return { cwd: baseDir, entries: relativeEntries };
+}
+
+function groupFilesByParentDirectory(files: FileItem[]): Map<string, FileItem[]> {
+  const m = new Map<string, FileItem[]>();
+  for (const f of files) {
+    const parent = path.normalize(path.dirname(f.path));
+    const arr = m.get(parent);
+    if (arr) {
+      arr.push(f);
+    } else {
+      m.set(parent, [f]);
+    }
+  }
+  return m;
+}
+
+/** 在父目录内生成压缩包时的默认主文件名（不含扩展名） */
+function defaultArchiveBaseNameForParentDir(parentDir: string): string {
+  let norm = path.normalize(parentDir);
+  while (
+    norm.length > 1 &&
+    (norm.endsWith(path.sep) || norm.endsWith("/") || norm.endsWith("\\"))
+  ) {
+    norm = norm.slice(0, -1);
+  }
+  const base = path.basename(norm);
+  if (base && base !== "." && base !== "..") {
+    return base;
+  }
+  const drive = norm.match(/^([a-zA-Z]):$/);
+  if (drive) {
+    return `${drive[1].toUpperCase()}-盘`;
+  }
+  return "archive";
+}
+
+/**
+ * 写入一个压缩包并返回最终路径。
+ * 单条目时使用与「分别压缩」相同的包内路径布局；多条目时使用与「单个压缩包」相同。
+ */
+async function createCompressedArchive(
+  files: FileItem[],
+  outputDir: string,
+  outputBaseName: string,
+  config: CompressConfig,
+): Promise<string> {
+  if (files.length === 0) {
+    throw new Error("没有可压缩的文件");
+  }
+
+  await ensureDir(outputDir);
+
+  const outputPath = path.join(outputDir, `${outputBaseName}.${config.format}`);
+  const finalPath =
+    (await safeDest(
+      outputPath,
+      config.password ? "overwrite" : "overwrite",
+    )) || outputPath;
+
+  if (config.format === "zip" || config.format === "7z" || config.format === "tar") {
+    if (files.length === 1) {
+      const file = files[0];
+      await run7zCreateArchive(
+        config.format,
+        finalPath,
+        [file.name],
+        path.dirname(file.path),
+        config.password,
+      );
+    } else {
+      const { cwd, entries } = buildArchiveEntries(files);
+      if (entries.length === 0) {
+        throw new Error("没有可压缩的文件");
+      }
+      await run7zCreateArchive(
+        config.format,
+        finalPath,
+        entries,
+        cwd,
+        config.password,
+      );
+    }
+  }
+
+  return finalPath;
 }
 
 async function executeMove(
@@ -165,17 +279,15 @@ function getExtractDir(filePath: string, mode: "current" | "separate"): string {
   return path.join(dir, baseName);
 }
 
-async function extractZip(
-  filePath: string,
-  destDir: string,
-  password?: string,
-): Promise<void> {
-  const zip = new AdmZip(filePath);
-  zip.extractAllTo(destDir, true, false, password || "");
-}
-
 async function extractTar(filePath: string, destDir: string): Promise<void> {
-  await tar.extract({ file: filePath, cwd: destDir });
+  await new Promise<void>((resolve, reject) => {
+    const input = createReadStream(filePath);
+    const unpack = tar.x({ cwd: destDir });
+    input.pipe(unpack);
+    unpack.once("finish", () => resolve());
+    unpack.once("error", reject);
+    input.once("error", reject);
+  });
 }
 
 async function extract7z(
@@ -190,7 +302,8 @@ async function extract7z(
   await run7zCommand(args);
 }
 
-async function extractZipStream(
+/** ZIP：读流 + unzipper 写出，失败再交给 7za（主进程不整包进内存） */
+async function extractZipStreaming(
   filePath: string,
   destDir: string,
   password?: string,
@@ -199,8 +312,8 @@ async function extractZipStream(
     const stream = createReadStream(filePath).pipe(
       unzipper.Extract({ path: destDir, ...(password ? { password } : {}) }),
     );
-    stream.on("close", resolve);
-    stream.on("error", reject);
+    stream.once("close", resolve);
+    stream.once("error", reject);
   });
 }
 
@@ -233,9 +346,9 @@ async function extractArchiveBody(
     switch (format) {
       case "zip":
         try {
-          await extractZip(filePath, destDir, pwd);
+          await extractZipStreaming(filePath, destDir, pwd);
         } catch {
-          await extractZipStream(filePath, destDir, pwd);
+          await extract7z(filePath, destDir, pwd);
         }
         return;
       case "sevenZip":
@@ -308,7 +421,9 @@ async function removeSourcePathQuiet(
   }
 }
 
-/** 从列表中移除已解压的压缩包，追加解压目录下相对解压前新增的文件/文件夹项。 */
+/**
+ * 从列表中移除已解压的压缩包，追加解压目录下相对解压前新增的文件/文件夹项（仅 `destDir` 下的一级，不展开子目录内文件）。
+ */
 async function executeExtract(
   step: WorkflowStep,
   files: FileItem[],
@@ -351,10 +466,14 @@ async function executeExtract(
       const newItems = itemsAfter
         .filter((i) => !beforeSet.has(path.normalize(i.path)))
         .sort((a, b) => a.path.localeCompare(b.path));
-      resultFiles.push(...newItems);
+      const destNorm = path.normalize(destDir);
+      const topLevelNew = newItems.filter(
+        (i) => path.dirname(path.normalize(i.path)) === destNorm,
+      );
+      resultFiles.push(...topLevelNew);
 
       if (config.deleteOutputsOnTaskSuccess) {
-        for (const item of newItems) {
+        for (const item of topLevelNew) {
           deferredOutputPaths.push(item.path);
         }
       }
@@ -367,7 +486,7 @@ async function executeExtract(
         level: "info",
         message: `解压完成（${
           format === "unknown" ? "7z-兜底" : format
-        }）：${file.path} -> ${destDir}，新增 ${newItems.length} 项`,
+        }）：${file.path} -> ${destDir}，新增（一级）${topLevelNew.length} 项`,
       });
 
       if (config.deleteSource) {
@@ -409,143 +528,133 @@ async function executeCompress(
   const resultFiles: FileItem[] = [];
   const deferredOutputPaths: string[] = [];
 
-  if (config.mode === "single") {
-    const outputDir = path.dirname(files[0]?.path || ".");
-    const outputName = config.outputName || `archive-${Date.now()}`;
-    const outputPath = path.join(outputDir, `${outputName}.${config.format}`);
-    const finalPath =
-      (await safeDest(
-        outputPath,
-        config.password ? "overwrite" : "overwrite",
-      )) || outputPath;
+  if (files.length === 0) {
+    logger.log({
+      taskId: ctx.taskId,
+      runId: ctx.runId,
+      stepId: step.id,
+      timestamp: Date.now(),
+      level: "warn",
+      message: "压缩步骤跳过：没有输入文件",
+    });
+    return { success: true, files: [] };
+  }
 
-    try {
-      if (config.format === "zip") {
-        const zip = new AdmZip();
-        for (const file of files) {
-          if (file.isDirectory) {
-            zip.addLocalFolder(file.path, file.name);
-          } else {
-            zip.addLocalFile(file.path, "", file.name);
-          }
-        }
-        zip.writeZip(finalPath);
-      } else if (config.format === "7z") {
-        const { cwd, entries } = buildArchiveEntries(files);
-        if (entries.length === 0) {
-          throw new Error("没有可压缩的文件");
-        }
-        const args = ["a", "-t7z", "-y", finalPath, ...entries];
-        if (config.password) {
-          args.push(`-p${config.password}`);
-        }
-        await run7zCommand(args, cwd);
-      } else {
-        const tarEntries = files.map((f) => f.path);
-        await tar.create(
-          { file: finalPath, cwd: path.dirname(tarEntries[0]) },
-          tarEntries.map((p) => path.relative(path.dirname(tarEntries[0]), p)),
+  const recordSuccess = async (
+    finalPath: string,
+    bundle: FileItem[],
+    infoMessage: string,
+  ): Promise<void> => {
+    resultFiles.push({
+      path: finalPath,
+      name: path.basename(finalPath),
+      isDirectory: false,
+      size: (await fs.stat(finalPath)).size,
+      modifiedAt: Date.now(),
+    });
+
+    if (config.deleteOutputsOnTaskSuccess) {
+      deferredOutputPaths.push(finalPath);
+    }
+
+    logger.log({
+      taskId: ctx.taskId,
+      runId: ctx.runId,
+      stepId: step.id,
+      timestamp: Date.now(),
+      level: "info",
+      message: infoMessage,
+    });
+
+    if (config.deleteSource) {
+      for (const src of bundle) {
+        await removeSourcePathQuiet(
+          src.path,
+          src.isDirectory,
+          ctx,
+          step.id,
+          `压缩后已删除源：${src.path}`,
         );
       }
-
-      resultFiles.push({
-        path: finalPath,
-        name: path.basename(finalPath),
-        isDirectory: false,
-        size: (await fs.stat(finalPath)).size,
-        modifiedAt: Date.now(),
-      });
-
-      if (config.deleteOutputsOnTaskSuccess) {
-        deferredOutputPaths.push(finalPath);
-      }
-
-      logger.log({
-        taskId: ctx.taskId,
-        runId: ctx.runId,
-        stepId: step.id,
-        timestamp: Date.now(),
-        level: "info",
-        message: `已压缩为单个文件：${finalPath}`,
-      });
-
-      if (config.deleteSource) {
-        for (const src of files) {
-          await removeSourcePathQuiet(
-            src.path,
-            src.isDirectory,
-            ctx,
-            step.id,
-            `压缩后已删除源：${src.path}`,
-          );
-        }
-      }
-    } catch (e) {
-      logger.log({
-        taskId: ctx.taskId,
-        runId: ctx.runId,
-        stepId: step.id,
-        timestamp: Date.now(),
-        level: "error",
-        message: `压缩失败：${(e as Error).message}`,
-      });
     }
-  } else {
-    for (const file of files) {
-      const outputDir = path.dirname(file.path);
-      const outputName = file.name;
-      const outputPath = path.join(outputDir, `${outputName}.${config.format}`);
-      const finalPath = (await safeDest(outputPath, "overwrite")) || outputPath;
+  };
 
+  if (config.mode === "single") {
+    if (config.singleGroupByParentDir !== false) {
+      const groups = groupFilesByParentDirectory(files);
+      const sortedParents = [...groups.keys()].sort((a, b) =>
+        a.localeCompare(b),
+      );
+      for (const parent of sortedParents) {
+        const bundle = groups.get(parent)!;
+        const custom = config.outputName?.trim();
+        const baseName =
+          custom && custom.length > 0
+            ? custom
+            : defaultArchiveBaseNameForParentDir(parent);
+        try {
+          const finalPath = await createCompressedArchive(
+            bundle,
+            parent,
+            baseName,
+            config,
+          );
+          await recordSuccess(
+            finalPath,
+            bundle,
+            `已按父目录压缩：${finalPath}（含 ${bundle.length} 项）`,
+          );
+        } catch (e) {
+          logger.log({
+            taskId: ctx.taskId,
+            runId: ctx.runId,
+            stepId: step.id,
+            timestamp: Date.now(),
+            level: "error",
+            message: `压缩失败（${parent}）：${(e as Error).message}`,
+          });
+        }
+      }
+    } else {
+      const outputDir = path.dirname(files[0].path);
+      const outputName = config.outputName || `archive-${Date.now()}`;
       try {
-        if (config.format === "zip") {
-          const zip = new AdmZip();
-          if (file.isDirectory) {
-            zip.addLocalFolder(file.path);
-          } else {
-            zip.addLocalFile(file.path);
-          }
-          zip.writeZip(finalPath);
-        } else if (config.format === "7z") {
-          const args = ["a", "-t7z", "-y", finalPath, file.name];
-          if (config.password) {
-            args.push(`-p${config.password}`);
-          }
-          await run7zCommand(args, outputDir);
-        } else {
-          await tar.create({ file: finalPath, cwd: outputDir }, [file.name]);
-        }
-
-        resultFiles.push({
-          path: finalPath,
-          name: path.basename(finalPath),
-          isDirectory: false,
-          size: (await fs.stat(finalPath)).size,
-          modifiedAt: Date.now(),
-        });
-
-        if (config.deleteOutputsOnTaskSuccess) {
-          deferredOutputPaths.push(finalPath);
-        }
-
+        const finalPath = await createCompressedArchive(
+          files,
+          outputDir,
+          outputName,
+          config,
+        );
+        await recordSuccess(
+          finalPath,
+          files,
+          `已压缩为单个文件：${finalPath}`,
+        );
+      } catch (e) {
         logger.log({
           taskId: ctx.taskId,
           runId: ctx.runId,
           stepId: step.id,
           timestamp: Date.now(),
-          level: "info",
-          message: `压缩完成：${file.path} -> ${finalPath}`,
+          level: "error",
+          message: `压缩失败：${(e as Error).message}`,
         });
-
-        if (config.deleteSource) {
-          await removeSourcePathQuiet(
-            file.path,
-            file.isDirectory,
-            ctx,
-            step.id,
-            `压缩后已删除源：${file.path}`,
-          );
-        }
+      }
+    }
+  } else {
+    for (const file of files) {
+      try {
+        const finalPath = await createCompressedArchive(
+          [file],
+          path.dirname(file.path),
+          file.name,
+          config,
+        );
+        await recordSuccess(
+          finalPath,
+          [file],
+          `压缩完成：${file.path} -> ${finalPath}`,
+        );
       } catch (e) {
         logger.log({
           taskId: ctx.taskId,

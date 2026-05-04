@@ -42,7 +42,13 @@ function createEmptyStep(type: StepType, index: number): WorkflowStep {
     filter: { filter: { operator: "and", conditions: [] } },
     move: { move: { destination: "", overwrite: "skip" } },
     extract: { extract: { mode: "current", overwrite: "skip" } },
-    compress: { compress: { mode: "single", format: "zip" } },
+    compress: {
+      compress: {
+        mode: "single",
+        format: "zip",
+        singleGroupByParentDir: true,
+      },
+    },
     delete: { delete: { permanent: true } },
   };
   return {
@@ -815,7 +821,7 @@ function ExtractConfigPanel({
               })
             }
           />
-          <span>成功后删产出</span>
+          <span>任务成功删产出</span>
         </label>
       </div>
     </div>
@@ -829,6 +835,7 @@ function CompressConfigPanel({
   config: {
     mode: "single" | "separate";
     outputName?: string;
+    singleGroupByParentDir?: boolean;
     format: "zip" | "tar" | "7z";
     password?: string;
     deleteSource?: boolean;
@@ -837,6 +844,7 @@ function CompressConfigPanel({
   onChange: (config: {
     mode: "single" | "separate";
     outputName?: string;
+    singleGroupByParentDir?: boolean;
     format: "zip" | "tar" | "7z";
     password?: string;
     deleteSource?: boolean;
@@ -854,6 +862,9 @@ function CompressConfigPanel({
               onChange({
                 ...config,
                 mode: e.target.value as "single" | "separate",
+                ...(e.target.value === "separate"
+                  ? { singleGroupByParentDir: false }
+                  : { singleGroupByParentDir: true }),
               })
             }
           >
@@ -887,7 +898,11 @@ function CompressConfigPanel({
               onChange={(e) =>
                 onChange({ ...config, outputName: e.target.value })
               }
-              placeholder="如 archive-2026"
+              placeholder={
+                config.singleGroupByParentDir !== false
+                  ? "留空则各包用所在父目录名"
+                  : "如 archive-2026"
+              }
             />
           </div>
           <div className="form-group">
@@ -925,8 +940,27 @@ function CompressConfigPanel({
               })
             }
           />
-          <span>成功后删包</span>
+          <span>任务成功后删包</span>
         </label>
+        {config.mode === "single" && (
+          <>
+            <span className="step-delete-options-sep" aria-hidden />
+            <label>
+              <input
+                type="checkbox"
+                checked={config.singleGroupByParentDir !== false}
+                onChange={(e) =>
+                  onChange({
+                    ...config,
+                    singleGroupByParentDir: e.target.checked,
+                  })
+                }
+                title="不同父目录各生成一个压缩包；名称见上方「压缩包名称」，留空则用父文件夹名"
+              />
+              <span>按父目录分包</span>
+            </label>
+          </>
+        )}
       </div>
     </div>
   );
